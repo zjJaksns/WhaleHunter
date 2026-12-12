@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import asyncpg
 from aiogram import Bot, F, Router
-from aiogram.filters import Command, CommandObject, CommandStart
+from aiogram.filters import Command, CommandObject
 from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, LabeledPrice, Message,
                            PreCheckoutQuery)
@@ -120,14 +120,6 @@ async def handle_code(m: Message, db: asyncpg.Pool, code: str):
 
 
 # ---------- пользователь ----------
-@router.message(CommandStart(deep_link=True))
-async def start_deeplink(m: Message, command: CommandObject, db: asyncpg.Pool):
-    arg = command.args or ""
-    if arg.startswith("chk_"):
-        return await handle_code(m, db, arg[4:])
-    await m.answer("Привет! Главное меню: /start")
-
-
 @router.message(Command("promo"))
 async def promo_cmd(m: Message, command: CommandObject, db: asyncpg.Pool):
     if not command.args:
@@ -173,7 +165,7 @@ async def pre_checkout(q: PreCheckoutQuery):
     await q.answer(ok=True)
 
 
-@router.message(F.successful_payment)
+@router.message(F.successful_payment.invoice_payload.startswith("pro:"))
 async def paid(m: Message, db: asyncpg.Pool):
     rid = int(m.successful_payment.invoice_payload.split(":")[1])
     async with db.acquire() as c:

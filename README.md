@@ -1,39 +1,31 @@
-# WhaleHunter Bot
+# 🐋 WhaleHunter Bot
 
-Telegram-бот (aiogram 3 + PostgreSQL). Сейчас: промокоды/чеки и оплата Pro через Telegram Stars.
-Дальше: модули «Киты» и «Охотник».
+Один бот, четыре модуля + админка. aiogram 3 · PostgreSQL · Railway.
 
-## Локальный запуск
-```bash
-python -m venv .venv && source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env   # заполни значения
-export $(grep -v '^#' .env | xargs)
-python main.py
-```
+| Модуль | Что делает |
+|---|---|
+| 🐋 Киты | слежка за TON-кошельками (TonAPI), алерт по каждой транзакции |
+| 🎯 Охотник | слежка за поиском Авито: новые объявления и падение цены |
+| 🎨 AI-арт / NFT | генерация картинки, заказ минта за Stars |
+| 🛠 Админка | `/admin`: статистика, спонсоры (ОП), рассылка, юзеры, заказы минта |
+| 🔒 ОП | обязательные подписки на каналы, управляются из админки |
+| ⭐ Pro / 🎟 промо / 👥 рефералка | единый Pro на все модули |
 
-## Деплой: GitHub + Railway
-1. Залей репозиторий на GitHub (см. команды ниже).
-2. Railway → New Project → Deploy from GitHub repo → выбери репозиторий.
-3. В проекте: + New → Database → PostgreSQL.
-4. В сервисе бота → Variables:
-   - `BOT_TOKEN` — токен от @BotFather
-   - `DATABASE_URL` — Add Reference → Postgres → `DATABASE_URL`
-   - `ADMIN_IDS` — твой Telegram ID (через запятую, если несколько)
-   - `PRO_PRICE`, `PRO_DAYS` — по желанию
-5. Deploy. Бот работает как worker (polling), порт и домен не нужны.
+## Запуск
+1. `cp .env.example .env`, заполни `BOT_TOKEN`, `DATABASE_URL`, `ADMIN_IDS`.
+2. `pip install -r requirements.txt && python main.py` (схема создаётся сама из `schema.sql`).
+3. Railway: тип сервиса worker, команда из `Procfile`.
 
-```bash
-git init && git add . && git commit -m "init"
-git branch -M main
-git remote add origin https://github.com/USER/whalehunter-bot.git
-git push -u origin main
-```
+## Спонсоры (ОП)
+`/admin` → Спонсоры → Добавить. Бот должен быть **админом** в канале. Канал можно добавить по `@username`,
+`-100…` ID или пересланным постом (для приватных). Админы ОП не видят.
 
-## Команды
-- `/promo КОД` — активировать код
-- `t.me/<бот>?start=chk_КОД` — чек-ссылка
-- `/newpromo percent|fixed|days ЗНАЧЕНИЕ АКТИВАЦИЙ ЧАСОВ` — админ, пример: `/newpromo percent 30 50 48h`
-- `/promostats КОД` — админ, статистика
+## Лимиты (config.py → LIMITS)
+Free / Pro: кошельки 3 / 30, поиски 2 / 20, генерации в день 3 / 30. Проверка поисков: 30 / 10 мин.
 
-Callback-кнопки для общего меню: `my_checks` (🎁 Мои чеки), `buy_pro` (⭐ Купить Pro).
+## Ограничения
+- **Охотник**: у Авито нет API, парсится HTML выдачи. Может ловить капчу/блок по IP: для сервера нужен
+  прокси в `HUNTER_PROXY`, и вёрстка может измениться. Другие площадки добавляются в `fetch_items()`.
+- **Минт**: бот принимает оплату и создаёт заказ, NFT выдаётся вручную (админка → Заказы минта → «Выдан»).
+  Автоматический on-chain минт подключается в `art.mint_paid()`.
+- FSM-состояния хранятся в памяти: после рестарта открытые диалоги сбрасываются.

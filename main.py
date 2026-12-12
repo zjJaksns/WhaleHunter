@@ -1,28 +1,47 @@
 import asyncio
 import logging
-import os
 from pathlib import Path
 
 import asyncpg
 from aiogram import Bot, Dispatcher
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.types import BotCommand
 
-from promo import router as promo_router
+import admin, art, hunter, menu, promo, subs, whales
+from config import DSN, TOKEN
+from mw import UserMW
 
-logging.basicConfig(level=logging.INFO)
-
-TOKEN = os.environ["BOT_TOKEN"]
-DSN = os.environ["DATABASE_URL"]  # Railway подставляет сам, если подключен Postgres
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 
 
 async def main():
     db = await asyncpg.create_pool(DSN)
     await db.execute(Path(__file__).with_name("schema.sql").read_text())
-    bot = Bot(TOKEN)
+
+    bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
-    dp["db"] = db  # инжектится в хендлеры по имени
-    dp.include_router(promo_router)
+    dp["db"] = db
+
+    for obs in (dp.message, dp.callback_query):
+        obs.outer_middleware(UserMW())
+        obs.outer_middleware(subs.SubGate())
+
+    for r in (subs.router, admin.router, promo.router, menu.router,
+              whales.router, hunter.router, art.router):
+        dp.include_router(r)
+
+    await bot.set_my_commands([BotCommand(command="start", description="Меню"),
+                               BotCommand(command="art", description="Нарисовать картинку"),
+                               BotCommand(command="promo", description="Ввести промокод")])
     await bot.delete_webhook(drop_pending_updates=True)
-    await dp.start_polling(bot)
+    workers = [asyncio.create_task(whales.worker(bot, db)), asyncio.create_task(hunter.worker(bot, db))]
+    try:
+        await dp.start_polling(bot)
+    finally:
+        for w in workers:
+            w.cancel()
+        await db.close()
 
 
 if __name__ == "__main__":
