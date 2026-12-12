@@ -31,9 +31,16 @@ async def main():
               whales.router, hunter.router, art.router):
         dp.include_router(r)
 
-    await bot.set_my_commands([BotCommand(command="start", description="Меню"),
-                               BotCommand(command="art", description="Нарисовать картинку"),
-                               BotCommand(command="promo", description="Ввести промокод")])
+    await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
+                               BotCommand(command="art", description="Быстрая аватарка с ником"),
+                               BotCommand(command="promo", description="Ввести промокод"),
+                               BotCommand(command="help", description="Помощь")])
+    try:
+        await bot.set_my_short_description("Аватарки и NFT-карточки с твоим ником, слежка за китами TON и ценами")
+        await bot.set_my_description("🐋 WhaleHunter\n\n🎨 Рисую аватарки и NFT-карточки по описанию, с твоим ником\n"
+                                     "🐋 Слежу за кошельками TON\n🎯 Ловлю новые объявления и падение цен")
+    except Exception:
+        logging.getLogger(__name__).warning("set description failed")
     await bot.delete_webhook(drop_pending_updates=True)
     workers = [asyncio.create_task(whales.worker(bot, db)), asyncio.create_task(hunter.worker(bot, db))]
     try:

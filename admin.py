@@ -1,4 +1,4 @@
-"""🛠 Админ-панель: статистика, спонсоры (ОП), рассылка, юзеры, заказы минта."""
+"""🛠 Админ-панель: статистика, спонсоры (ОП), рассылка, юзеры, промокоды."""
 import asyncio
 import html
 import logging
@@ -26,13 +26,12 @@ class St(StatesGroup):
     sponsor = State()
     bcast = State()
     user = State()
-    done = State()
 
 
 def panel_kb():
     return kb([b("📊 Статистика", "adm:stats"), b("📢 Спонсоры (ОП)", "adm:sp")],
               [b("📣 Рассылка", "adm:bc"), b("👤 Юзер", "adm:usr")],
-              [b("🪙 Заказы минта", "adm:ord"), b("🎟 Промокоды", "adm:promo")],
+              [b("🎟 Промокоды", "adm:promo")],
               [b("⬅️ Меню", "menu")])
 
 
@@ -64,12 +63,11 @@ async def stats(cb: CallbackQuery, db):
       (SELECT count(*) FROM wallets) wallets,
       (SELECT count(*) FROM hunts WHERE active) hunts,
       (SELECT count(*) FROM art_gen) arts,
-      (SELECT count(*) FROM mint_orders WHERE status='pending') pend,
       (SELECT count(*) FROM sponsors WHERE active) sp""")
     await show(cb, (f"📊 <b>Статистика</b>\n\n👥 Юзеров: {v['total']} (+{v['new24']} за 24ч)\n"
                     f"🔥 Активны за 24ч: {v['dau']}\n⭐ Pro: {v['pro']}\n🚫 Бан: {v['banned']}\n\n"
                     f"🐋 Кошельков: {v['wallets']}\n🎯 Активных поисков: {v['hunts']}\n"
-                    f"🎨 Генераций: {v['arts']}\n🪙 Заказов в ожидании: {v['pend']}\n"
+                    f"🎨 Генераций: {v['arts']}\n"
                     f"📢 Активных спонсоров: {v['sp']}"), BACK)
     await cb.answer()
 
@@ -234,43 +232,6 @@ async def usr_ban(cb: CallbackQuery, db):
     text, markup = await card(db, int(uid))
     await show(cb, text, markup)
     await cb.answer()
-
-
-# ---------- заказы минта ----------
-@router.callback_query(F.data == "adm:ord")
-async def orders(cb: CallbackQuery, db):
-    rows = await db.fetch(
-        """SELECT o.id, o.user_id, o.ton_address, a.prompt, a.file_id FROM mint_orders o
-           JOIN art_gen a ON a.id=o.art_id WHERE o.status='pending' ORDER BY o.id LIMIT 10""")
-    await show(cb, f"🪙 Заказов в ожидании: {len(rows)}", BACK)
-    for r in rows:
-        await cb.message.answer_photo(
-            r["file_id"], caption=(f"#{r['id']} · юзер <code>{r['user_id']}</code>\n"
-                                   f"Адрес: <code>{r['ton_address']}</code>\n<i>{html.escape(r['prompt'][:200])}</i>"),
-            reply_markup=kb([b("✅ Выдан", f"adm:od:{r['id']}")]))
-    await cb.answer()
-
-
-@router.callback_query(F.data.startswith("adm:od:"))
-async def order_done(cb: CallbackQuery, state: FSMContext):
-    await state.set_state(St.done)
-    await state.update_data(oid=int(cb.data.split(":")[2]))
-    await cb.message.answer("Пришли ссылку на заминченный NFT (tonviewer / getgems):")
-    await cb.answer()
-
-
-@router.message(St.done, F.text)
-async def order_link(m: Message, bot: Bot, db, state: FSMContext):
-    oid = (await state.get_data())["oid"]
-    await state.clear()
-    uid = await db.fetchval("UPDATE mint_orders SET status='done', result=$2 WHERE id=$1 RETURNING user_id",
-                            oid, m.text.strip())
-    if uid:
-        try:
-            await bot.send_message(uid, f"🪙 Твой NFT готов! Заказ #{oid}\n{m.text.strip()}")
-        except Exception:
-            pass
-    await m.answer(f"✅ Заказ #{oid} закрыт.", reply_markup=kb([b("🪙 Заказы", "adm:ord")]))
 
 
 # ---------- промокоды ----------

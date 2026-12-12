@@ -5,7 +5,6 @@ TOKEN = os.environ["BOT_TOKEN"]
 DSN = os.environ["DATABASE_URL"]
 ADMINS = {int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()}
 
-MINT_PRICE = int(os.getenv("MINT_PRICE", "150"))  # Stars
 REF_DAYS = int(os.getenv("REF_DAYS", "3"))
 TONAPI_KEY = os.getenv("TONAPI_KEY", "")
 HUNTER_PROXY = os.getenv("HUNTER_PROXY") or None

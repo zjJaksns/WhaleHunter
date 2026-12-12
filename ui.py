@@ -3,6 +3,7 @@ from aiogram.types import (CallbackQuery, InlineKeyboardButton,
                            InlineKeyboardMarkup, LinkPreviewOptions)
 
 NOPREV = LinkPreviewOptions(is_disabled=True)
+LINE = "━━━━━━━━━━━━━━"
 
 
 def b(text: str, data: str) -> InlineKeyboardButton:
@@ -17,11 +18,15 @@ def kb(*rows) -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[list(r) for r in rows])
 
 
+def head(emoji: str, title: str, sub: str | None = None) -> str:
+    return f"{emoji} <b>{title}</b>\n" + (f"<i>{sub}</i>\n" if sub else "") + f"{LINE}\n"
+
+
 def main_kb():
-    return kb([b("🐋 Киты", "whales"), b("🎯 Охотник", "hunter")],
-              [b("🎨 AI-арт / NFT", "art")],
-              [b("🎁 Мои чеки", "my_checks"), b("⭐ Pro", "buy_pro")],
-              [b("👤 Профиль", "profile"), b("👥 Рефералка", "ref")])
+    return kb([b("🎨 Аватарки и NFT-карточки", "art")],
+              [b("🐋 Киты", "whales"), b("🎯 Охотник", "hunter")],
+              [b("⭐ Pro", "buy_pro"), b("🎁 Мои чеки", "my_checks")],
+              [b("👤 Профиль", "profile"), b("👥 Друзья", "ref")])
 
 
 def back(data: str = "menu"):
