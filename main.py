@@ -6,13 +6,32 @@ import asyncpg
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, FSInputFile
 
-import admin, art, hunter, menu, promo, subs, whales
-from config import DSN, TOKEN
+import admin, core, ref, subs, wd
+from config import ADMINS, DSN, TOKEN
+from db import set_setting, setting
 from mw import UserMW
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+async def install_banner(bot: Bot, db):
+    """Один раз заливает banner.gif как баннер бота (нужно, чтобы админ уже нажал /start у бота)."""
+    p = Path(__file__).with_name("banner.gif")
+    if not p.exists() or await setting(db, "banner_auto") or await setting(db, "banner_id"):
+        return
+    for admin_id in ADMINS:
+        try:
+            msg = await bot.send_animation(admin_id, FSInputFile(p),
+                                           caption="🖼 Баннер установлен. Сменить: /admin → Настройки → Баннер.")
+        except Exception:
+            continue
+        await set_setting(db, "banner_id", msg.animation.file_id)
+        await set_setting(db, "banner_type", "animation")
+        await set_setting(db, "banner_auto", "1")
+        return
+    logging.getLogger(__name__).info("banner not installed: admin has not started the bot yet")
 
 
 async def main():
@@ -27,27 +46,16 @@ async def main():
         obs.outer_middleware(UserMW())
         obs.outer_middleware(subs.SubGate())
 
-    for r in (subs.router, admin.router, promo.router, menu.router,
-              whales.router, hunter.router, art.router):
+    for r in (subs.router, core.router, admin.router, ref.router, wd.router):
         dp.include_router(r)
 
     await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
-                               BotCommand(command="art", description="Быстрая аватарка с ником"),
-                               BotCommand(command="promo", description="Ввести промокод"),
-                               BotCommand(command="help", description="Помощь")])
-    try:
-        await bot.set_my_short_description("Аватарки и NFT-карточки с твоим ником, слежка за китами TON и ценами")
-        await bot.set_my_description("🐋 WhaleHunter\n\n🎨 Рисую аватарки и NFT-карточки по описанию, с твоим ником\n"
-                                     "🐋 Слежу за кошельками TON\n🎯 Ловлю новые объявления и падение цен")
-    except Exception:
-        logging.getLogger(__name__).warning("set description failed")
+                               BotCommand(command="id", description="Мой ID")])
     await bot.delete_webhook(drop_pending_updates=True)
-    workers = [asyncio.create_task(whales.worker(bot, db)), asyncio.create_task(hunter.worker(bot, db))]
+    await install_banner(bot, db)
     try:
         await dp.start_polling(bot)
     finally:
-        for w in workers:
-            w.cancel()
         await db.close()
 
 

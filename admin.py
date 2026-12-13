@@ -1,7 +1,8 @@
-"""🛠 Админ-панель: статистика, спонсоры (ОП), рассылка, юзеры, промокоды."""
+"""🛠 Админ-панель: статистика, выплаты, спонсоры (ОП), конкурс, рассылка, юзеры, настройки."""
 import asyncio
 import html
 import logging
+from decimal import Decimal, InvalidOperation
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramRetryAfter
@@ -11,8 +12,10 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
 import subs
+import wd
 from config import ADMINS
-from promo import extend_pro
+from core import disp
+from db import money, set_setting, setting
 from ui import b, kb, show
 
 log = logging.getLogger(__name__)
@@ -26,29 +29,33 @@ class St(StatesGroup):
     sponsor = State()
     bcast = State()
     user = State()
+    bal = State()
+    contest = State()
+    setting = State()
 
 
 def panel_kb():
-    return kb([b("📊 Статистика", "adm:stats"), b("📢 Спонсоры (ОП)", "adm:sp")],
+    return kb([b("📊 Статистика", "adm:stats"), b("💸 Выплаты", "adm:wd")],
+              [b("📢 Спонсоры (ОП)", "adm:sp"), b("🏆 Конкурс", "adm:ct")],
               [b("📣 Рассылка", "adm:bc"), b("👤 Юзер", "adm:usr")],
-              [b("🎟 Промокоды", "adm:promo")],
-              [b("⬅️ Меню", "menu")])
+              [b("⚙️ Настройки", "adm:set")], [b("‹ В меню", "menu")])
+
+
+BACK = kb([b("‹ Админка", "adm")])
+HEAD = "🛠 <b>Админ-панель</b>"
 
 
 @router.message(Command("admin"))
 async def admin(m: Message, state: FSMContext):
     await state.clear()
-    await m.answer("🛠 <b>Админ-панель</b>", reply_markup=panel_kb())
+    await m.answer(HEAD, reply_markup=panel_kb())
 
 
 @router.callback_query(F.data == "adm")
 async def admin_cb(cb: CallbackQuery, state: FSMContext):
     await state.clear()
-    await show(cb, "🛠 <b>Админ-панель</b>", panel_kb())
+    await show(cb, HEAD, panel_kb())
     await cb.answer()
-
-
-BACK = kb([b("⬅️ Админка", "adm")])
 
 
 # ---------- статистика ----------
@@ -58,30 +65,66 @@ async def stats(cb: CallbackQuery, db):
       (SELECT count(*) FROM users) total,
       (SELECT count(*) FROM users WHERE created_at > now() - interval '1 day') new24,
       (SELECT count(*) FROM users WHERE last_seen > now() - interval '1 day') dau,
-      (SELECT count(*) FROM users WHERE pro_until > now()) pro,
       (SELECT count(*) FROM users WHERE banned) banned,
-      (SELECT count(*) FROM wallets) wallets,
-      (SELECT count(*) FROM hunts WHERE active) hunts,
-      (SELECT count(*) FROM art_gen) arts,
+      (SELECT count(*) FROM referrals WHERE rewarded) refs,
+      (SELECT count(*) FROM referrals WHERE NOT rewarded) wait,
+      (SELECT COALESCE(sum(balance),0) FROM users) bal,
+      (SELECT COALESCE(sum(withdrawn),0) FROM users) paid,
+      (SELECT count(*) FROM withdrawals WHERE status IN ('pending','processing')) pw,
+      (SELECT COALESCE(sum(amount),0) FROM withdrawals WHERE status IN ('pending','processing')) pws,
       (SELECT count(*) FROM sponsors WHERE active) sp""")
-    await show(cb, (f"📊 <b>Статистика</b>\n\n👥 Юзеров: {v['total']} (+{v['new24']} за 24ч)\n"
-                    f"🔥 Активны за 24ч: {v['dau']}\n⭐ Pro: {v['pro']}\n🚫 Бан: {v['banned']}\n\n"
-                    f"🐋 Кошельков: {v['wallets']}\n🎯 Активных поисков: {v['hunts']}\n"
-                    f"🎨 Генераций: {v['arts']}\n"
+    await show(cb, (f"📊 <b>Статистика</b>\n\n👥 Юзеров: <b>{v['total']}</b> (+{v['new24']} за 24ч)\n🔥 Активны за 24ч: {v['dau']}\n"
+                    f"🚫 В бане: {v['banned']}\n\n🤝 Засчитанных рефералов: <b>{v['refs']}</b>\n⏳ Ждут подписки/проверки: {v['wait']}\n\n"
+                    f"💰 Балансы юзеров: <b>{money(v['bal'])}</b>\n⏳ В заявках на вывод: {money(v['pws'])} ({v['pw']} шт.)\n"
+                    f"💵 Уже выплачено: {money(v['paid'])}\n<i>Долг перед юзерами: {money(v['bal'] + v['pws'])}</i>\n\n"
                     f"📢 Активных спонсоров: {v['sp']}"), BACK)
     await cb.answer()
 
 
+# ---------- выплаты ----------
+@router.callback_query(F.data == "adm:wd")
+async def wd_list(cb: CallbackQuery, db):
+    rows = await db.fetch("""SELECT w.id, w.user_id, w.amount, u.username, u.first_name FROM withdrawals w
+                             JOIN users u ON u.id=w.user_id WHERE w.status='pending' ORDER BY w.id LIMIT 10""")
+    await show(cb, f"💸 <b>Заявки на вывод</b>: {len(rows)}" + ("" if rows else "\nПусто 🎉"), BACK)
+    for r in rows:
+        await cb.message.answer(f"💸 <b>Заявка #{r['id']}</b>\n{html.escape(disp(r['username'], r['first_name'], r['user_id']))} "
+                                f"(<code>{r['user_id']}</code>) — <b>{money(r['amount'])}</b>", reply_markup=wd.wd_admin_kb(r["id"]))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:wd_pay:"))
+async def wd_pay(cb: CallbackQuery, bot: Bot, db):
+    await cb.answer("Отправляю…")
+    ok, text = await wd.pay_via_cryptobot(bot, db, int(cb.data.split(":")[2]))
+    await show(cb, text, None if ok else cb.message.reply_markup)
+
+
+@router.callback_query(F.data.startswith("adm:wd_man:"))
+async def wd_manual(cb: CallbackQuery, bot: Bot, db):
+    wid = int(cb.data.split(":")[2])
+    row = await wd.finish_paid(bot, db, wid, "manual")
+    await cb.answer()
+    await show(cb, f"✅ Заявка #{wid} отмечена выплаченной ({money(row['amount'])})" if row else "Заявка уже обработана")
+
+
+@router.callback_query(F.data.startswith("adm:wd_rej:"))
+async def wd_reject(cb: CallbackQuery, bot: Bot, db):
+    wid = int(cb.data.split(":")[2])
+    row = await wd.reject(bot, db, wid)
+    await cb.answer()
+    await show(cb, f"❌ Заявка #{wid} отклонена, {money(row['amount'])} вернулись юзеру" if row else "Заявка уже обработана")
+
+
 # ---------- спонсоры ----------
 @router.callback_query(F.data == "adm:sp")
-async def sp_list(cb: CallbackQuery, db, state: FSMContext = None):
+async def sp_list(cb: CallbackQuery, db):
     rows = await db.fetch("SELECT * FROM sponsors ORDER BY id")
     text = "📢 <b>Обязательные подписки</b>\n\n" + (
         "\n".join(f"{'✅' if r['active'] else '⏸'} {html.escape(r['title'])} — {r['url']}" for r in rows)
-        or "Пока пусто. Добавь канал — бот должен быть в нём админом.")
-    btns = [[b(("⏸ " if r["active"] else "▶️ ") + r["title"][:22], f"adm:sp_t:{r['id']}"),
-             b("🗑", f"adm:sp_d:{r['id']}")] for r in rows]
-    btns += [[b("➕ Добавить канал", "adm:sp_add")], [b("⬅️ Админка", "adm")]]
+        or "Пока пусто. Добавь канал: бот должен быть в нём админом.")
+    btns = [[b(("⏸ " if r["active"] else "▶️ ") + r["title"][:22], f"adm:sp_t:{r['id']}"), b("🗑", f"adm:sp_d:{r['id']}")] for r in rows]
+    btns += [[b("➕ Добавить канал", "adm:sp_add")], [b("‹ Админка", "adm")]]
     await show(cb, text, kb(*btns))
     await cb.answer()
 
@@ -103,9 +146,8 @@ async def sp_del(cb: CallbackQuery, db):
 @router.callback_query(F.data == "adm:sp_add")
 async def sp_add(cb: CallbackQuery, state: FSMContext):
     await state.set_state(St.sponsor)
-    await cb.message.answer("Добавь бота админом в канал/чат, затем пришли:\n"
-                            "• <code>@username</code> канала, или\n• ID вида <code>-100…</code>, или\n"
-                            "• любой пост из канала пересланным сообщением (для приватных).\n\n/cancel — отмена")
+    await cb.message.answer("Добавь бота админом в канал/чат, затем пришли:\n• <code>@username</code> канала, или\n"
+                            "• ID вида <code>-100…</code>, или\n• любой пост из канала пересланным сообщением (для приватных).\n\n/cancel — отмена")
     await cb.answer()
 
 
@@ -126,17 +168,91 @@ async def sp_save(m: Message, bot: Bot, db, state: FSMContext):
         mem = await bot.get_chat_member(chat.id, me.id)
         if mem.status not in ("administrator", "creator"):
             return await m.answer("❌ Бот не админ в этом канале. Сделай админом и пришли ещё раз.")
-        url = (f"https://t.me/{chat.username}" if chat.username
-               else (chat.invite_link or await bot.export_chat_invite_link(chat.id)))
+        url = f"https://t.me/{chat.username}" if chat.username else (chat.invite_link or await bot.export_chat_invite_link(chat.id))
     except Exception as e:
         return await m.answer(f"❌ Не получилось: {html.escape(str(e)[:150])}")
-    await db.execute(
-        """INSERT INTO sponsors(chat_id, title, url) VALUES($1,$2,$3)
-           ON CONFLICT (chat_id) DO UPDATE SET title=EXCLUDED.title, url=EXCLUDED.url, active=TRUE""",
-        chat.id, chat.title or str(chat.id), url)
+    await db.execute("""INSERT INTO sponsors(chat_id, title, url) VALUES($1,$2,$3)
+                        ON CONFLICT (chat_id) DO UPDATE SET title=EXCLUDED.title, url=EXCLUDED.url, active=TRUE""",
+                     chat.id, chat.title or str(chat.id), url)
     subs.ok_until.clear()
     await state.clear()
     await m.answer(f"✅ Добавлен: {html.escape(chat.title or '')}", reply_markup=kb([b("📢 К списку", "adm:sp")]))
+
+
+# ---------- конкурс ----------
+async def contest_top(db, c, n=3):
+    return await db.fetch(
+        """SELECT u.id, u.username, u.first_name, count(*) n FROM referrals r JOIN users u ON u.id=r.referrer_id
+           WHERE r.rewarded AND NOT u.banned AND r.rewarded_at BETWEEN $1 AND $2
+           GROUP BY u.id ORDER BY n DESC, min(r.rewarded_at) LIMIT $3""", c["starts_at"], c["ends_at"], n)
+
+
+@router.callback_query(F.data == "adm:ct")
+async def ct(cb: CallbackQuery, db):
+    c = await db.fetchrow("SELECT * FROM contests WHERE status='active' ORDER BY id DESC LIMIT 1")
+    if not c:
+        return await show(cb, "🏆 <b>Конкурс</b>\n\nАктивного конкурса нет.",
+                          kb([b("➕ Создать конкурс", "adm:ct_new")], [b("‹ Админка", "adm")]))
+    top = await contest_top(db, c)
+    lines = "\n".join(f"{i + 1}. {html.escape(disp(r['username'], r['first_name'], r['id']))} — {r['n']}" for i, r in enumerate(top))
+    await show(cb, (f"🏆 <b>Конкурс #{c['id']}</b>\nПриз: <b>{money(c['prize'])}</b>\nДо: {c['ends_at']:%d.%m %H:%M} UTC\n\n"
+                    + (lines or "Пока нет участников") + "\n\n<i>Приз начисляется на баланс победителя (1 место).</i>"),
+               kb([b("🏁 Завершить и наградить", f"adm:ct_win:{c['id']}")], [b("⛔ Закрыть без награды", f"adm:ct_close:{c['id']}")],
+                  [b("‹ Админка", "adm")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:ct_new")
+async def ct_new(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(St.contest)
+    await cb.message.answer("Пришли приз в $ и длительность в часах через пробел, например:\n<code>18 24</code>\n\n/cancel — отмена")
+    await cb.answer()
+
+
+@router.message(St.contest, F.text)
+async def ct_create(m: Message, db, state: FSMContext):
+    try:
+        prize, hours = m.text.split()
+        prize, hours = Decimal(prize.replace(",", ".")), float(hours.replace(",", "."))
+        assert 0 < prize <= 100000 and 0 < hours <= 24 * 60
+    except Exception:
+        return await m.answer("Формат: <code>приз часы</code>, например <code>18 24</code>")
+    await db.execute("UPDATE contests SET status='closed' WHERE status='active'")
+    await db.execute("INSERT INTO contests(prize, ends_at) VALUES($1, now() + $2::float8 * interval '1 hour')", prize, hours)
+    await state.clear()
+    await m.answer(f"✅ Конкурс создан: приз {money(prize)}, {hours:g} ч.", reply_markup=kb([b("🏆 К конкурсу", "adm:ct")]))
+
+
+@router.callback_query(F.data.startswith("adm:ct_close:"))
+async def ct_close(cb: CallbackQuery, db):
+    await db.execute("UPDATE contests SET status='closed' WHERE id=$1", int(cb.data.split(":")[2]))
+    await cb.answer("Закрыт")
+    await ct(cb, db)
+
+
+@router.callback_query(F.data.startswith("adm:ct_win:"))
+async def ct_win(cb: CallbackQuery, bot: Bot, db):
+    cid = int(cb.data.split(":")[2])
+    async with db.acquire() as c, c.transaction():
+        row = await c.fetchrow("UPDATE contests SET status='closed' WHERE id=$1 AND status='active' RETURNING *", cid)
+        if not row:
+            return await cb.answer("Уже закрыт", show_alert=True)
+        top = await contest_top(c, row, 1)
+        if top:
+            w = top[0]
+            await c.execute("UPDATE contests SET winner_id=$2 WHERE id=$1", cid, w["id"])
+            await c.execute("UPDATE users SET balance=balance+$2 WHERE id=$1", w["id"], row["prize"])
+            await c.execute("INSERT INTO ledger(user_id, delta, reason) VALUES($1,$2,$3)", w["id"], row["prize"], f"contest:{cid}")
+    if top:
+        try:
+            await bot.send_message(w["id"], f"🏆 Ты выиграл конкурс! <b>+{money(row['prize'])}</b> на баланс 🎉")
+        except Exception:
+            pass
+        text = f"🏁 Конкурс завершён. Победитель: {html.escape(disp(w['username'], w['first_name'], w['id']))} ({w['n']} друзей), приз {money(row['prize'])} начислен."
+    else:
+        text = "🏁 Конкурс завершён, участников не было."
+    await show(cb, text, BACK)
+    await cb.answer()
 
 
 # ---------- рассылка ----------
@@ -150,8 +266,7 @@ async def bc_start(cb: CallbackQuery, state: FSMContext):
 @router.message(St.bcast)
 async def bc_preview(m: Message, state: FSMContext):
     await state.update_data(chat=m.chat.id, mid=m.message_id)
-    await m.answer("Так увидят юзеры ⬆️ Отправить всем?",
-                   reply_markup=kb([b("✅ Отправить", "adm:bc_go"), b("❌ Отмена", "adm")]),
+    await m.answer("Так увидят юзеры ⬆️ Отправить всем?", reply_markup=kb([b("✅ Отправить", "adm:bc_go"), b("❌ Отмена", "adm")]),
                    reply_to_message_id=m.message_id)
 
 
@@ -159,7 +274,7 @@ async def run_bcast(bot: Bot, db, chat: int, mid: int, admin_id: int):
     ids = [r["id"] for r in await db.fetch("SELECT id FROM users WHERE NOT banned")]
     ok = fail = 0
     for uid in ids:
-        for attempt in (1, 2):
+        for _ in (1, 2):
             try:
                 await bot.copy_message(uid, chat, mid)
                 ok += 1
@@ -191,13 +306,13 @@ async def card(db, uid: int):
     r = await db.fetchrow("SELECT * FROM users WHERE id=$1", uid)
     if not r:
         return "Юзер не найден", BACK
-    pro = f"⭐ до {r['pro_until']:%d.%m.%Y}" if r["pro_until"] and r["pro_until"].timestamp() > __import__("time").time() else "нет"
-    refs = await db.fetchval("SELECT count(*) FROM users WHERE referrer=$1", uid)
-    text = (f"👤 <code>{uid}</code> @{r['username'] or '—'}\nPro: {pro}\nБан: {'да' if r['banned'] else 'нет'}\n"
-            f"Рефералов: {refs}\nС нами с {r['created_at']:%d.%m.%Y}")
-    return text, kb([b("+7 дн Pro", f"adm:u_pro:{uid}:7"), b("+30 дн Pro", f"adm:u_pro:{uid}:30")],
+    refs = await db.fetchval("SELECT count(*) FROM referrals WHERE referrer_id=$1 AND rewarded", uid)
+    by = f"\nПришёл от: <code>{r['referrer']}</code>" if r["referrer"] else ""
+    text = (f"👤 <code>{uid}</code> @{r['username'] or '—'}\nБаланс: <b>{money(r['balance'])}</b> · заработано {money(r['earned'])} · "
+            f"выведено {money(r['withdrawn'])}\nДрузей: {refs}{by}\nБан: {'да' if r['banned'] else 'нет'}\nС нами с {r['created_at']:%d.%m.%Y}")
+    return text, kb([b("💰 Изменить баланс", f"adm:u_bal:{uid}")],
                     [b("✅ Разбанить" if r["banned"] else "🚫 Забанить", f"adm:u_ban:{uid}:{0 if r['banned'] else 1}")],
-                    [b("⬅️ Админка", "adm")])
+                    [b("‹ Админка", "adm")])
 
 
 @router.callback_query(F.data == "adm:usr")
@@ -216,15 +331,6 @@ async def usr_find(m: Message, db, state: FSMContext):
     await m.answer(text, reply_markup=markup)
 
 
-@router.callback_query(F.data.startswith("adm:u_pro:"))
-async def usr_pro(cb: CallbackQuery, db):
-    _, _, uid, days = cb.data.split(":")
-    await extend_pro(db, int(uid), int(days))
-    text, markup = await card(db, int(uid))
-    await show(cb, text, markup)
-    await cb.answer(f"+{days} дн.")
-
-
 @router.callback_query(F.data.startswith("adm:u_ban:"))
 async def usr_ban(cb: CallbackQuery, db):
     _, _, uid, flag = cb.data.split(":")
@@ -234,9 +340,108 @@ async def usr_ban(cb: CallbackQuery, db):
     await cb.answer()
 
 
-# ---------- промокоды ----------
-@router.callback_query(F.data == "adm:promo")
-async def promo_help(cb: CallbackQuery):
-    await show(cb, ("🎟 <b>Промокоды</b>\n\nСоздание и управление — командами из promo-модуля "
-                    "(формат смотри в /newpromo без аргументов)."), BACK)
+@router.callback_query(F.data.startswith("adm:u_bal:"))
+async def usr_bal(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(St.bal)
+    await state.update_data(uid=int(cb.data.split(":")[2]))
+    await cb.message.answer("На сколько изменить баланс? Пришли число со знаком, например <code>+0.5</code> или <code>-1</code>")
     await cb.answer()
+
+
+@router.message(St.bal, F.text)
+async def usr_bal_apply(m: Message, db, state: FSMContext):
+    uid = (await state.get_data())["uid"]
+    try:
+        delta = Decimal(m.text.strip().replace(",", "."))
+        assert abs(delta) <= 100000
+    except (InvalidOperation, AssertionError):
+        return await m.answer("Пришли число, например <code>+0.5</code>")
+    row = await db.fetchrow("UPDATE users SET balance=balance+$2 WHERE id=$1 AND balance+$2 >= 0 RETURNING balance", uid, delta)
+    await state.clear()
+    if not row:
+        return await m.answer("❌ Юзер не найден или баланс ушёл бы в минус.")
+    await db.execute("INSERT INTO ledger(user_id, delta, reason) VALUES($1,$2,'admin')", uid, delta)
+    text, markup = await card(db, uid)
+    await m.answer(text, reply_markup=markup)
+
+
+# ---------- настройки ----------
+SETTINGS = {"reward": "💰 Награда за реферала", "min_withdraw": "💵 Минимум для вывода",
+            "support": "🛟 Поддержка", "title": "🏷 Название"}
+
+
+@router.callback_query(F.data == "adm:set")
+async def set_menu(cb: CallbackQuery, db, state: FSMContext):
+    await state.clear()
+    sup = await setting(db, "support") or "—"
+    ban = "есть ✅" if await setting(db, "banner_id") else "нет"
+    await show(cb, (f"⚙️ <b>Настройки</b>\n\n💰 Награда за реферала: <b>${await setting(db, 'reward')}</b>\n"
+                    f"💵 Минимум для вывода: <b>${await setting(db, 'min_withdraw')}</b>\n🛟 Поддержка: {html.escape(sup)}\n"
+                    f"🏷 Название: {html.escape(await setting(db, 'title'))}\n🖼 Баннер (фото/GIF): {ban}"),
+               kb([b("💰 Награда", "adm:s:reward"), b("💵 Мин. вывод", "adm:s:min_withdraw")],
+                  [b("🛟 Поддержка", "adm:s:support"), b("🏷 Название", "adm:s:title")],
+                  [b("🖼 Баннер", "adm:s:banner"), b("🗑 Убрать баннер", "adm:banner_off")], [b("‹ Админка", "adm")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "adm:banner_off")
+async def banner_off(cb: CallbackQuery, db, state: FSMContext):
+    await set_setting(db, "banner_id", "")
+    await set_setting(db, "banner_type", "")
+    await cb.answer("Баннер убран")
+    await set_menu(cb, db, state)
+
+
+HINTS = {"reward": "Пришли награду за реферала в $, например <code>0.05</code>",
+         "min_withdraw": "Пришли минимум для вывода в $ (не меньше 1), например <code>1</code>",
+         "support": "Пришли @username или ссылку t.me/… для кнопки «Поддержка» (или <code>-</code>, чтобы убрать)",
+         "title": "Пришли название бота (до 40 символов)",
+         "banner": "Пришли фото или GIF-анимацию для баннера"}
+
+
+@router.callback_query(F.data.startswith("adm:s:"))
+async def set_ask(cb: CallbackQuery, state: FSMContext):
+    key = cb.data.split(":")[2]
+    await state.set_state(St.setting)
+    await state.update_data(key=key)
+    await cb.message.answer(HINTS[key] + "\n\n/cancel — отмена")
+    await cb.answer()
+
+
+@router.message(St.setting)
+async def set_save(m: Message, db, state: FSMContext):
+    key = (await state.get_data())["key"]
+    if key == "banner":
+        if m.animation:
+            await set_setting(db, "banner_id", m.animation.file_id)
+            await set_setting(db, "banner_type", "animation")
+        elif m.photo:
+            await set_setting(db, "banner_id", m.photo[-1].file_id)
+            await set_setting(db, "banner_type", "photo")
+        else:
+            return await m.answer("Нужно фото или GIF.")
+    else:
+        t = (m.text or "").strip()
+        if key in ("reward", "min_withdraw"):
+            try:
+                v = Decimal(t.replace(",", "."))
+            except InvalidOperation:
+                return await m.answer("Пришли число, например <code>0.05</code>")
+            if not (Decimal("0.01") <= v <= 100) or (key == "min_withdraw" and v < 1):
+                return await m.answer("Недопустимое значение (награда 0.01–100, минимум вывода от 1).")
+            t = f"{v:.2f}"
+        elif key == "support":
+            if t == "-":
+                t = ""
+            elif t.startswith("@"):
+                t = "https://t.me/" + t[1:]
+            elif t.startswith("t.me/"):
+                t = "https://" + t
+            elif not t.startswith("https://t.me/"):
+                return await m.answer("Нужен @username или ссылка вида https://t.me/…")
+        elif key == "title":
+            if not t or len(t) > 40:
+                return await m.answer("От 1 до 40 символов.")
+        await set_setting(db, key, t)
+    await state.clear()
+    await m.answer("✅ Сохранено", reply_markup=kb([b("⚙️ Настройки", "adm:set")]))

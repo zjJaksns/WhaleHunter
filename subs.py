@@ -5,13 +5,16 @@ import time
 from aiogram import BaseMiddleware, Bot, F, Router
 from aiogram.types import CallbackQuery, Message
 
+import core
+import ref
 from config import ADMINS
-from ui import b, kb, main_kb, ub
+from ui import b, kb, send_screen, ub
 
 log = logging.getLogger(__name__)
 router = Router()
-ok_until: dict[int, float] = {}  # кэш «уже подписан» на 60 сек
+ok_until: dict[int, float] = {}
 CACHE_SEC = 60
+GATE_TEXT = "🔒 <b>Чтобы пользоваться ботом, подпишись на спонсоров</b>\n\nПосле подписки нажми «Я подписался»:"
 
 
 async def missing(bot: Bot, db, uid: int):
@@ -23,8 +26,7 @@ async def missing(bot: Bot, db, uid: int):
         except Exception as e:  # бот не админ / канал удалён — не блокируем юзера
             log.warning("sponsor %s check failed: %s", r["chat_id"], e)
             continue
-        if mem.status in ("left", "kicked") or (
-                mem.status == "restricted" and not getattr(mem, "is_member", True)):
+        if mem.status in ("left", "kicked") or (mem.status == "restricted" and not getattr(mem, "is_member", True)):
             out.append(r)
     return out
 
@@ -35,9 +37,6 @@ def gate_kb(rows):
     return kb(*btns)
 
 
-GATE_TEXT = "🔒 Чтобы пользоваться ботом, подпишись на наших спонсоров и нажми «Я подписался»:"
-
-
 class SubGate(BaseMiddleware):
     async def __call__(self, handler, event, data):
         u = data.get("event_from_user")
@@ -45,19 +44,19 @@ class SubGate(BaseMiddleware):
             return await handler(event, data)
         if isinstance(event, Message) and event.successful_payment:
             return await handler(event, data)
-        if isinstance(event, CallbackQuery) and event.data == "check_subs":
+        if isinstance(event, CallbackQuery) and (event.data == "check_subs" or (event.data or "").startswith("cap:")):
             return await handler(event, data)
         if ok_until.get(u.id, 0) > time.time():
             return await handler(event, data)
         miss = await missing(data["bot"], data["db"], u.id)
         if not miss:
             ok_until[u.id] = time.time() + CACHE_SEC
+            await core.settle(data["bot"], data["db"], u.id)
             return await handler(event, data)
+        target = event.message if isinstance(event, CallbackQuery) else event
         if isinstance(event, CallbackQuery):
             await event.answer()
-            await event.message.answer(GATE_TEXT, reply_markup=gate_kb(miss))
-        else:
-            await event.answer(GATE_TEXT, reply_markup=gate_kb(miss))
+        await send_screen(target, data["db"], GATE_TEXT, gate_kb(miss))
 
 
 @router.callback_query(F.data == "check_subs")
@@ -71,4 +70,5 @@ async def check(cb: CallbackQuery, bot: Bot, db):
         await cb.message.delete()
     except Exception:
         pass
-    await cb.message.answer("✅ Подписки подтверждены. Меню:", reply_markup=main_kb())
+    await core.settle(bot, db, cb.from_user.id)
+    await ref.send_home(cb.message, db, cb.from_user)
