@@ -11,6 +11,7 @@ from aiogram.types import BotCommand, FSInputFile
 import admin, core, ref, subs, wd
 from config import ADMINS, DSN, TOKEN
 from db import set_setting, setting
+from schema import SCHEMA
 from mw import UserMW
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -36,7 +37,7 @@ async def install_banner(bot: Bot, db):
 
 async def main():
     db = await asyncpg.create_pool(DSN)
-    await db.execute(Path(__file__).with_name("schema.sql").read_text())
+    await db.execute(SCHEMA)
 
     bot = Bot(TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     dp = Dispatcher()
