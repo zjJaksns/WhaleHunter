@@ -3,7 +3,9 @@ from decimal import Decimal
 import asyncpg
 
 DEFAULTS = {"reward": "0.05", "min_withdraw": "1.00", "support": "", "title": "AMNIAM",
-            "banner_id": "", "banner_type": "", "banner_auto": ""}
+            "banner_id": "", "banner_type": "", "banner_auto": "",
+            "max_withdraw": "0", "wd_cooldown": "0", "wd_fee": "0", "wd_enabled": "1", "auto_pay": "0",
+            "auto_limit": "0", "daily_ref_cap": "0", "bonus": "0"}
 _cache: dict[str, str] = {}
 
 
@@ -25,6 +27,14 @@ async def reward(db) -> Decimal:
 
 async def min_withdraw(db) -> Decimal:
     return Decimal(await setting(db, "min_withdraw"))
+
+
+async def dec(db, key: str) -> Decimal:
+    return Decimal(await setting(db, key))
+
+
+async def flag(db, key: str) -> bool:
+    return (await setting(db, key)) == "1"
 
 
 def money(x) -> str:

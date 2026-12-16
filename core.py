@@ -7,7 +7,7 @@ import time
 from aiogram import Bot, F, Router
 from aiogram.types import CallbackQuery
 
-from db import money, reward
+from db import dec, money, reward
 from ui import b, kb
 
 log = logging.getLogger(__name__)
@@ -25,7 +25,16 @@ def disp(username, first_name, uid) -> str:
 async def credit_referral(db, referred_id: int):
     """Атомарно начисляет награду пригласившему. Возвращает (referrer_id, сумма) или None."""
     r = await reward(db)
+    cap = int(await dec(db, "daily_ref_cap"))
     async with db.acquire() as c, c.transaction():
+        if cap > 0:  # защита от накрутки: не больше N засчитанных друзей на одного пригласившего в сутки
+            ref = await c.fetchval("SELECT referrer_id FROM referrals WHERE referred_id=$1 AND NOT rewarded", referred_id)
+            if ref is None:
+                return None
+            today = await c.fetchval("SELECT count(*) FROM referrals WHERE referrer_id=$1 AND rewarded "
+                                     "AND rewarded_at >= date_trunc('day', now())", ref)
+            if today >= cap:
+                return None
         row = await c.fetchrow(
             """UPDATE referrals SET rewarded=TRUE, rewarded_at=now(), amount=$2
                WHERE referred_id=$1 AND NOT rewarded

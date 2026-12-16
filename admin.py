@@ -2,6 +2,7 @@
 import asyncio
 import html
 import logging
+import re
 from decimal import Decimal, InvalidOperation
 
 from aiogram import Bot, F, Router
@@ -11,11 +12,12 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, Message
 
+import cryptopay
 import subs
 import wd
 from config import ADMINS
 from core import disp
-from db import money, set_setting, setting
+from db import dec, money, set_setting, setting
 from ui import b, kb, show
 
 log = logging.getLogger(__name__)
@@ -32,13 +34,15 @@ class St(StatesGroup):
     bal = State()
     contest = State()
     setting = State()
+    promo = State()
 
 
 def panel_kb():
     return kb([b("📊 Статистика", "adm:stats"), b("💸 Выплаты", "adm:wd")],
               [b("📢 Спонсоры (ОП)", "adm:sp"), b("🏆 Конкурс", "adm:ct")],
               [b("📣 Рассылка", "adm:bc"), b("👤 Юзер", "adm:usr")],
-              [b("⚙️ Настройки", "adm:set")], [b("‹ В меню", "menu")])
+              [b("🎟 Промокоды", "adm:pc"), b("📈 Динамика", "adm:dyn")],
+              [b("📜 История выплат", "adm:wdh"), b("⚙️ Настройки", "adm:set")], [b("‹ В меню", "menu")])
 
 
 BACK = kb([b("‹ Админка", "adm")])
@@ -84,12 +88,12 @@ async def stats(cb: CallbackQuery, db):
 # ---------- выплаты ----------
 @router.callback_query(F.data == "adm:wd")
 async def wd_list(cb: CallbackQuery, db):
-    rows = await db.fetch("""SELECT w.id, w.user_id, w.amount, u.username, u.first_name FROM withdrawals w
+    rows = await db.fetch("""SELECT w.id, w.user_id, w.amount, w.fee, u.username, u.first_name FROM withdrawals w
                              JOIN users u ON u.id=w.user_id WHERE w.status='pending' ORDER BY w.id LIMIT 10""")
     await show(cb, f"💸 <b>Заявки на вывод</b>: {len(rows)}" + ("" if rows else "\nПусто 🎉"), BACK)
     for r in rows:
         await cb.message.answer(f"💸 <b>Заявка #{r['id']}</b>\n{html.escape(disp(r['username'], r['first_name'], r['user_id']))} "
-                                f"(<code>{r['user_id']}</code>) — <b>{money(r['amount'])}</b>", reply_markup=wd.wd_admin_kb(r["id"]))
+                                f"(<code>{r['user_id']}</code>) — <b>{money(r['amount'] - r['fee'])}</b>", reply_markup=wd.wd_admin_kb(r["id"]))
     await cb.answer()
 
 
@@ -105,7 +109,7 @@ async def wd_manual(cb: CallbackQuery, bot: Bot, db):
     wid = int(cb.data.split(":")[2])
     row = await wd.finish_paid(bot, db, wid, "manual")
     await cb.answer()
-    await show(cb, f"✅ Заявка #{wid} отмечена выплаченной ({money(row['amount'])})" if row else "Заявка уже обработана")
+    await show(cb, f"✅ Заявка #{wid} отмечена выплаченной ({money(row['payout'])})" if row else "Заявка уже обработана")
 
 
 @router.callback_query(F.data.startswith("adm:wd_rej:"))
@@ -114,6 +118,18 @@ async def wd_reject(cb: CallbackQuery, bot: Bot, db):
     row = await wd.reject(bot, db, wid)
     await cb.answer()
     await show(cb, f"❌ Заявка #{wid} отклонена, {money(row['amount'])} вернулись юзеру" if row else "Заявка уже обработана")
+
+
+@router.callback_query(F.data == "adm:wdh")
+async def wd_history(cb: CallbackQuery, db):
+    rows = await db.fetch("""SELECT w.id, w.amount, w.fee, w.status, w.processed_at, w.note, u.username, u.first_name, w.user_id
+                             FROM withdrawals w JOIN users u ON u.id=w.user_id WHERE w.status IN ('paid','rejected')
+                             ORDER BY w.processed_at DESC NULLS LAST LIMIT 15""")
+    lines = [f"#{r['id']} · {html.escape(disp(r['username'], r['first_name'], r['user_id']))} · <b>{money(r['amount'] - r['fee'])}</b> · "
+             f"{'✅' if r['status'] == 'paid' else '❌'} {r['processed_at']:%d.%m %H:%M}" + (f" ({r['note']})" if r["note"] else "") for r in rows]
+    total = await db.fetchval("SELECT COALESCE(sum(amount - fee),0) FROM withdrawals WHERE status='paid'")
+    await show(cb, f"📜 <b>История выплат</b> (всего выплачено {money(total)})\n\n" + ("\n".join(lines) or "Пока пусто"), BACK)
+    await cb.answer()
 
 
 # ---------- спонсоры ----------
@@ -310,7 +326,7 @@ async def card(db, uid: int):
     by = f"\nПришёл от: <code>{r['referrer']}</code>" if r["referrer"] else ""
     text = (f"👤 <code>{uid}</code> @{r['username'] or '—'}\nБаланс: <b>{money(r['balance'])}</b> · заработано {money(r['earned'])} · "
             f"выведено {money(r['withdrawn'])}\nДрузей: {refs}{by}\nБан: {'да' if r['banned'] else 'нет'}\nС нами с {r['created_at']:%d.%m.%Y}")
-    return text, kb([b("💰 Изменить баланс", f"adm:u_bal:{uid}")],
+    return text, kb([b("💰 Изменить баланс", f"adm:u_bal:{uid}"), b("🧾 Операции", f"adm:u_led:{uid}")],
                     [b("✅ Разбанить" if r["banned"] else "🚫 Забанить", f"adm:u_ban:{uid}:{0 if r['banned'] else 1}")],
                     [b("‹ Админка", "adm")])
 
@@ -324,10 +340,15 @@ async def usr_start(cb: CallbackQuery, state: FSMContext):
 
 @router.message(St.user, F.text)
 async def usr_find(m: Message, db, state: FSMContext):
-    if not m.text.strip().isdigit():
-        return await m.answer("Нужен числовой ID.")
+    t = m.text.strip()
+    if t.isdigit():
+        uid = int(t)
+    else:
+        uid = await db.fetchval("SELECT id FROM users WHERE lower(username)=lower($1)", t.lstrip("@"))
+        if not uid:
+            return await m.answer("Не нашёл такого юзера. Пришли числовой ID или @username.")
     await state.clear()
-    text, markup = await card(db, int(m.text.strip()))
+    text, markup = await card(db, uid)
     await m.answer(text, reply_markup=markup)
 
 
@@ -336,6 +357,22 @@ async def usr_ban(cb: CallbackQuery, db):
     _, _, uid, flag = cb.data.split(":")
     await db.execute("UPDATE users SET banned=$2 WHERE id=$1", int(uid), flag == "1")
     text, markup = await card(db, int(uid))
+    await show(cb, text, markup)
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:u_led:"))
+async def usr_ledger(cb: CallbackQuery, db):
+    uid = int(cb.data.split(":")[2])
+    rows = await db.fetch("SELECT delta, reason, created_at FROM ledger WHERE user_id=$1 ORDER BY id DESC LIMIT 12", uid)
+    lines = [f"{r['created_at']:%d.%m %H:%M} · <b>{'+' if r['delta'] > 0 else ''}{money(r['delta'])}</b> · {html.escape(r['reason'])}" for r in rows]
+    await show(cb, f"🧾 <b>Операции {uid}</b>\n\n" + ("\n".join(lines) or "Пусто"), kb([b("‹ К юзеру", f"adm:u_card:{uid}")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:u_card:"))
+async def usr_card(cb: CallbackQuery, db):
+    text, markup = await card(db, int(cb.data.split(":")[2]))
     await show(cb, text, markup)
     await cb.answer()
 
@@ -365,46 +402,141 @@ async def usr_bal_apply(m: Message, db, state: FSMContext):
     await m.answer(text, reply_markup=markup)
 
 
+# ---------- динамика ----------
+@router.callback_query(F.data == "adm:dyn")
+async def dynamics(cb: CallbackQuery, db):
+    rows = await db.fetch("""SELECT d::date AS day,
+        (SELECT count(*) FROM users WHERE created_at::date = d::date) AS new,
+        (SELECT count(*) FROM referrals WHERE rewarded_at::date = d::date) AS refs
+        FROM generate_series(current_date - 6, current_date, interval '1 day') d ORDER BY day DESC""")
+    v = await db.fetchrow("""SELECT count(*) FILTER (WHERE created_at >= date_trunc('day', now())) d,
+        count(*) FILTER (WHERE created_at >= date_trunc('month', now())) m,
+        count(*) FILTER (WHERE last_seen >= date_trunc('day', now())) dau,
+        count(*) FILTER (WHERE last_seen >= now() - interval '30 days') mau FROM users""")
+    top = await db.fetch("""SELECT u.id, u.username, u.first_name, count(*) c, u.balance FROM referrals r JOIN users u ON u.id=r.referrer_id
+                            WHERE r.rewarded GROUP BY u.id ORDER BY c DESC LIMIT 5""")
+    lines = "\n".join(f"{r['day']:%d.%m} · +{r['new']} юзеров · {r['refs']} засчитано" for r in rows)
+    tl = "\n".join(f"{i + 1}. {html.escape(disp(r['username'], r['first_name'], r['id']))} — {r['c']} (баланс {money(r['balance'])})" for i, r in enumerate(top))
+    await show(cb, (f"📈 <b>Динамика</b> (UTC)\n\nНовых сегодня: <b>{v['d']}</b> · за месяц: <b>{v['m']}</b>\n"
+                    f"Активных сегодня: {v['dau']} · за 30 дней: {v['mau']}\n\n<b>7 дней</b>\n{lines}\n\n<b>Топ рефоводов</b>\n{tl or '—'}"), BACK)
+    await cb.answer()
+
+
+# ---------- промокоды ----------
+@router.callback_query(F.data == "adm:pc")
+async def pc_list(cb: CallbackQuery, db, state: FSMContext):
+    await state.clear()
+    rows = await db.fetch("SELECT * FROM promocodes WHERE active ORDER BY created_at DESC LIMIT 15")
+    text = "🎟 <b>Промокоды</b>\n\n" + ("\n".join(f"<code>{r['code']}</code> — {money(r['amount'])} · {r['used']}/{r['max_uses']}" for r in rows) or "Активных нет.")
+    btns = [[b(f"🗑 {r['code']}", f"adm:pc_d:{r['code']}")] for r in rows]
+    btns += [[b("➕ Создать", "adm:pc_new")], [b("‹ Админка", "adm")]]
+    await show(cb, text, kb(*btns))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:pc_d:"))
+async def pc_del(cb: CallbackQuery, db, state: FSMContext):
+    await db.execute("UPDATE promocodes SET active=FALSE WHERE code=$1", cb.data.split(":", 2)[2])
+    await pc_list(cb, db, state)
+
+
+@router.callback_query(F.data == "adm:pc_new")
+async def pc_new(cb: CallbackQuery, state: FSMContext):
+    await state.set_state(St.promo)
+    await cb.message.answer("Пришли: <code>КОД сумма активаций</code>\nНапример: <code>AMNIAM 0.2 50</code> — код даёт $0.20, 50 активаций.\n/cancel — отмена")
+    await cb.answer()
+
+
+@router.message(St.promo, F.text)
+async def pc_create(m: Message, db, state: FSMContext):
+    try:
+        code, amount, uses = m.text.split()
+        code, amount, uses = code.upper(), Decimal(amount.replace(",", ".")), int(uses)
+        assert re.fullmatch(r"[A-Z0-9_]{3,20}", code) and Decimal("0.01") <= amount <= 100 and 1 <= uses <= 100000
+    except Exception:
+        return await m.answer("Формат: <code>КОД сумма активаций</code> (код A–Z, 0–9, _ от 3 до 20 символов). Например <code>AMNIAM 0.2 50</code>")
+    if await db.fetchval("SELECT 1 FROM promocodes WHERE code=$1", code):
+        return await m.answer("Такой код уже есть, придумай другой.")
+    await db.execute("INSERT INTO promocodes(code, amount, max_uses) VALUES($1,$2,$3)", code, amount, uses)
+    await state.clear()
+    await m.answer(f"✅ Промокод <code>{code}</code>: {money(amount)} × {uses} активаций", reply_markup=kb([b("🎟 К списку", "adm:pc")]))
+
+
 # ---------- настройки ----------
-SETTINGS = {"reward": "💰 Награда за реферала", "min_withdraw": "💵 Минимум для вывода",
-            "support": "🛟 Поддержка", "title": "🏷 Название"}
+D = Decimal
+NUMS = {  # ключ: (короткое имя, полное имя, тип, мин, макс)
+    "reward": ("💰 Награда", "Награда за друга", "money", D("0.01"), D("100")),
+    "min_withdraw": ("⬇️ Мин. вывод", "Минимум вывода", "money", D("0.01"), D("100000")),
+    "max_withdraw": ("⬆️ Макс. вывод", "Максимум за один вывод (0 = без лимита)", "money0", D("0"), D("1000000")),
+    "wd_cooldown": ("⏱ Пауза", "Пауза между выводами, часов (0 = нет)", "int", D("0"), D("720")),
+    "wd_fee": ("🧾 Комиссия", "Комиссия вывода, % (0 = нет)", "pct", D("0"), D("50")),
+    "daily_ref_cap": ("🛡 Друзей/сутки", "Макс. засчитанных друзей на человека в сутки (0 = без лимита)", "int", D("0"), D("100000")),
+    "bonus": ("🎁 Бонус", "Ежедневный бонус, $ (0 = выкл)", "money0", D("0"), D("100")),
+    "auto_limit": ("🤖 Лимит авто", "Авто-выплата без проверки до суммы, $ (0 = выкл)", "money0", D("0"), D("100000")),
+}
+TOGGLES = {"wd_enabled": "💵 Вывод", "auto_pay": "🤖 Авто-выплата"}
+
+
+def fmt_val(kind: str, v: str) -> str:
+    if kind in ("money", "money0"):
+        return money(v)
+    return f"{v}%" if kind == "pct" else v
 
 
 @router.callback_query(F.data == "adm:set")
 async def set_menu(cb: CallbackQuery, db, state: FSMContext):
     await state.clear()
+    lines = [f"{NUMS[k][1]}: <b>{fmt_val(NUMS[k][2], await setting(db, k))}</b>" for k in NUMS]
     sup = await setting(db, "support") or "—"
     ban = "есть ✅" if await setting(db, "banner_id") else "нет"
-    await show(cb, (f"⚙️ <b>Настройки</b>\n\n💰 Награда за реферала: <b>${await setting(db, 'reward')}</b>\n"
-                    f"💵 Минимум для вывода: <b>${await setting(db, 'min_withdraw')}</b>\n🛟 Поддержка: {html.escape(sup)}\n"
-                    f"🏷 Название: {html.escape(await setting(db, 'title'))}\n🖼 Баннер (фото/GIF): {ban}"),
-               kb([b("💰 Награда", "adm:s:reward"), b("💵 Мин. вывод", "adm:s:min_withdraw")],
-                  [b("🛟 Поддержка", "adm:s:support"), b("🏷 Название", "adm:s:title")],
-                  [b("🖼 Баннер", "adm:s:banner"), b("🗑 Убрать баннер", "adm:banner_off")], [b("‹ Админка", "adm")]))
+    on = {k: await setting(db, k) == "1" for k in TOGGLES}
+    pay = "включена" if cryptopay.enabled() else "недоступна (нет CRYPTO_PAY_TOKEN)"
+    text = ("⚙️ <b>Настройки</b>\n\n" + "\n".join(lines) + f"\n\n🛟 Поддержка: {html.escape(sup)}\n🏷 Название: {html.escape(await setting(db, 'title'))}\n"
+            f"🖼 Баннер: {ban}\n🤖 Crypto Pay: {pay}")
+    keys = list(NUMS)
+    rows = [[b(NUMS[k][0], f"adm:s:{k}") for k in keys[i:i + 2]] for i in range(0, len(keys), 2)]
+    rows.append([b(f"{'✅' if on[k] else '⛔'} {TOGGLES[k]}", f"adm:tg:{k}") for k in TOGGLES])
+    rows += [[b("🛟 Поддержка", "adm:s:support"), b("🏷 Название", "adm:s:title")],
+             [b("🖼 Баннер", "adm:s:banner"), b("🗑 Убрать баннер", "adm:banner_off")], [b("‹ Админка", "adm")]]
+    await show(cb, text, kb(*rows))
     await cb.answer()
+
+
+@router.callback_query(F.data.startswith("adm:tg:"))
+async def toggle(cb: CallbackQuery, db, state: FSMContext):
+    key = cb.data.split(":")[2]
+    if key not in TOGGLES:
+        return await cb.answer()
+    new = "0" if await setting(db, key) == "1" else "1"
+    if key == "auto_pay" and new == "1" and not cryptopay.enabled():
+        return await cb.answer("Сначала добавь CRYPTO_PAY_TOKEN в Railway", show_alert=True)
+    await set_setting(db, key, new)
+    await set_menu(cb, db, state)
 
 
 @router.callback_query(F.data == "adm:banner_off")
 async def banner_off(cb: CallbackQuery, db, state: FSMContext):
     await set_setting(db, "banner_id", "")
     await set_setting(db, "banner_type", "")
+    await set_setting(db, "banner_auto", "1")
     await cb.answer("Баннер убран")
     await set_menu(cb, db, state)
 
 
-HINTS = {"reward": "Пришли награду за реферала в $, например <code>0.05</code>",
-         "min_withdraw": "Пришли минимум для вывода в $ (не меньше 1), например <code>1</code>",
-         "support": "Пришли @username или ссылку t.me/… для кнопки «Поддержка» (или <code>-</code>, чтобы убрать)",
-         "title": "Пришли название бота (до 40 символов)",
-         "banner": "Пришли фото или GIF-анимацию для баннера"}
+HINTS = {"support": "Пришли @username или ссылку t.me/… для кнопки «Поддержка» (или <code>-</code>, чтобы убрать)",
+         "title": "Пришли название бота (до 40 символов)", "banner": "Пришли фото или GIF-анимацию для баннера"}
 
 
 @router.callback_query(F.data.startswith("adm:s:"))
-async def set_ask(cb: CallbackQuery, state: FSMContext):
+async def set_ask(cb: CallbackQuery, db, state: FSMContext):
     key = cb.data.split(":")[2]
     await state.set_state(St.setting)
     await state.update_data(key=key)
-    await cb.message.answer(HINTS[key] + "\n\n/cancel — отмена")
+    if key in NUMS:
+        hint = f"{NUMS[key][1]}\nСейчас: <b>{fmt_val(NUMS[key][2], await setting(db, key))}</b>\nПришли новое число."
+    else:
+        hint = HINTS[key]
+    await cb.message.answer(hint + "\n\n/cancel — отмена")
     await cb.answer()
 
 
@@ -420,16 +552,24 @@ async def set_save(m: Message, db, state: FSMContext):
             await set_setting(db, "banner_type", "photo")
         else:
             return await m.answer("Нужно фото или GIF.")
+        await set_setting(db, "banner_auto", "1")
     else:
         t = (m.text or "").strip()
-        if key in ("reward", "min_withdraw"):
+        if key in NUMS:
+            _, _, kind, lo, hi = NUMS[key]
             try:
                 v = Decimal(t.replace(",", "."))
             except InvalidOperation:
                 return await m.answer("Пришли число, например <code>0.05</code>")
-            if not (Decimal("0.01") <= v <= 100) or (key == "min_withdraw" and v < 1):
-                return await m.answer("Недопустимое значение (награда 0.01–100, минимум вывода от 1).")
-            t = f"{v:.2f}"
+            if not (lo <= v <= hi) or (kind == "int" and v != v.to_integral_value()):
+                return await m.answer(f"Допустимо от {lo} до {hi}" + (" (целое число)" if kind == "int" else ""))
+            if key == "min_withdraw":
+                mx = await dec(db, "max_withdraw")
+                if mx > 0 and v > mx:
+                    return await m.answer(f"Минимум не может быть больше максимума ({money(mx)}).")
+            if key == "max_withdraw" and v > 0 and v < await dec(db, "min_withdraw"):
+                return await m.answer("Максимум не может быть меньше минимума. Или 0 — без лимита.")
+            t = str(int(v)) if kind == "int" else f"{v:.1f}" if kind == "pct" else f"{v:.2f}"
         elif key == "support":
             if t == "-":
                 t = ""

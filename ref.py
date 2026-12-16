@@ -11,10 +11,14 @@ from aiogram.types import CallbackQuery, Message, User
 
 from config import ADMINS
 from core import disp
-from db import min_withdraw, money, reward, setting
+from db import dec, min_withdraw, money, reward, setting
 from ui import b, back, cb_copy, kb, send_screen, show, ub
 
 router = Router()
+
+
+def wd_range(mw, mxw) -> str:
+    return f"от {money(mw)}" + (f" до {money(mxw)}" if mxw > 0 else "")
 
 
 def mask(name: str) -> str:
@@ -38,15 +42,20 @@ async def home_content(db, uid: int):
     u = await db.fetchrow("SELECT balance, earned FROM users WHERE id=$1", uid)
     friends = await db.fetchval("SELECT count(*) FROM referrals WHERE referrer_id=$1 AND rewarded", uid)
     title, r, mw = await setting(db, "title"), await reward(db), await min_withdraw(db)
+    mxw = await dec(db, "max_withdraw")
     text = (f"💎 <b>{html.escape(title)}</b>\n<i>Приглашай друзей — получай реальные USDT!</i>\n\n"
             f"<blockquote>💰 Баланс: <b>{money(u['balance'])}</b>\n👥 Друзей: <b>{friends}</b>\n"
             f"📈 Заработано: <b>{money(u['earned'])}</b></blockquote>\n"
-            f"<blockquote>🎯 {money(r)} за каждого друга\n⚡ Вывод от {money(mw)} → CryptoBot</blockquote>")
+            f"<blockquote>🎯 {money(r)} за каждого друга\n⚡ Вывод {wd_range(mw, mxw)} → CryptoBot</blockquote>")
     rows = [[b("💸 Заработать", "earn")]]
     c = await active_contest(db)
     if c and c["ends_at"] > datetime.now(timezone.utc):
         rows.append([b(f"🏆 Конкурс · {money(c['prize'])} · {left(c['ends_at'])}", "contest")])
     rows += [[b("👤 Профиль", "profile"), b("📊 Топ", "top")], [b("💵 Вывести деньги", "wd")]]
+    extra_row = [b("🎟 Промокод", "promo")]
+    if await dec(db, "bonus") > 0:
+        extra_row.append(b("🎁 Бонус", "bonus"))
+    rows.append(extra_row)
     last = [b("ℹ️ Как это работает", "how")]
     sup = await setting(db, "support")
     if sup:
@@ -134,8 +143,30 @@ async def profile(cb: CallbackQuery, db):
                     f"📅 С нами с: {u['created_at']:%d.%m.%Y}</blockquote>\n"
                     f"<blockquote>💰 Баланс: <b>{money(u['balance'])}</b>\n📈 Заработано всего: {money(u['earned'])}\n"
                     f"💵 Выведено: {money(u['withdrawn'])}\n👥 Друзей: {friends}</blockquote>\n{prog}"),
-               kb([b("💵 Вывести деньги", "wd")], [b("👥 Мои рефералы", "myrefs"), b("💸 Заработать", "earn")],
-                  [b("‹ Назад", "menu")]))
+               kb([b("💵 Вывести деньги", "wd"), b("📜 Мои выводы", "wdhist")], [b("👥 Мои рефералы", "myrefs"), b("💸 Заработать", "earn")],
+                  [b("📈 Статистика", "stats")], [b("‹ Назад", "menu")]))
+    await cb.answer()
+
+
+@router.callback_query(F.data == "stats")
+async def stats(cb: CallbackQuery, db):
+    g = await db.fetchrow("""SELECT count(*) total,
+        count(*) FILTER (WHERE created_at >= date_trunc('day', now())) d,
+        count(*) FILTER (WHERE created_at >= date_trunc('month', now())) m,
+        count(*) FILTER (WHERE last_seen >= now() - interval '24 hours') online FROM users WHERE NOT banned""")
+    p = await db.fetchrow("""SELECT
+        count(*) FILTER (WHERE rewarded_at >= date_trunc('day', now())) d,
+        count(*) FILTER (WHERE rewarded_at >= date_trunc('month', now())) m,
+        COALESCE(sum(amount) FILTER (WHERE rewarded_at >= date_trunc('day', now())), 0) ed,
+        COALESCE(sum(amount) FILTER (WHERE rewarded_at >= date_trunc('month', now())), 0) em
+        FROM referrals WHERE referrer_id=$1 AND rewarded""", cb.from_user.id)
+    await show(cb, ("📈 <b>Статистика</b>\n\n<b>Все пользователи бота</b>\n"
+                    f"<blockquote>👥 Всего: <b>{g['total']}</b>\n🆕 За сегодня: <b>+{g['d']}</b>\n"
+                    f"📅 За месяц: <b>+{g['m']}</b>\n🔥 Онлайн за 24ч: <b>{g['online']}</b></blockquote>\n"
+                    "<b>Твои приглашения</b>\n"
+                    f"<blockquote>Сегодня: <b>{p['d']}</b> друзей · {money(p['ed'])}\n"
+                    f"За месяц: <b>{p['m']}</b> друзей · {money(p['em'])}</blockquote>\n"
+                    "<i>Время по UTC</i>"), kb([b("💸 Заработать", "earn")], [b("‹ Назад", "profile")]))
     await cb.answer()
 
 
@@ -193,10 +224,15 @@ async def contest(cb: CallbackQuery, db):
 @router.callback_query(F.data == "how")
 async def how(cb: CallbackQuery, db):
     r, mw = await reward(db), await min_withdraw(db)
+    mxw, fee, cd = await dec(db, "max_withdraw"), await dec(db, "wd_fee"), await dec(db, "wd_cooldown")
+    cap = int(await dec(db, "daily_ref_cap"))
+    lim_lines = f"• Вывод: {wd_range(mw, mxw)} за раз" + (f"\n• Комиссия вывода: {fee.normalize():f}%" if fee > 0 else "") \
+        + (f"\n• Пауза между выводами: {cd.normalize():f} ч" if cd > 0 else "") \
+        + (f"\n• Засчитываем до {cap} друзей в сутки" if cap > 0 else "")
     await show(cb, (f"ℹ️ <b>Как это работает</b>\n\n<blockquote>1️⃣ Возьми личную ссылку в разделе «Заработать»\n"
                     f"2️⃣ Отправь её друзьям, в чаты и соцсети\n3️⃣ За каждого нового пользователя — <b>{money(r)}</b> на баланс\n"
                     f"4️⃣ Накопил {money(mw)}? Выводи на CryptoBot</blockquote>\n📜 <b>Правила</b>\n"
-                    f"<blockquote>• Засчитываются только новые пользователи бота, прошедшие проверку и подписавшиеся на каналы\n"
+                    f"<blockquote>{lim_lines}\n• Засчитываются только новые пользователи бота, прошедшие проверку и подписавшиеся на каналы\n"
                     f"• Накрутка, боты и фейки = бан без выплаты\n• Заявки на вывод проверяются вручную</blockquote>\n"
                     f"💎 Выплаты в USDT на твой аккаунт @CryptoBot"),
                kb([b("💸 Начать зарабатывать", "earn")], [b("‹ Назад", "menu")]))

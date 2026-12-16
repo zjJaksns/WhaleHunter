@@ -6,15 +6,28 @@ import asyncpg
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.types import BotCommand, FSInputFile
+from aiogram.types import BotCommand, ErrorEvent, FSInputFile
 
-import admin, core, ref, subs, wd
+import admin, core, extra, ref, subs, wd
 from config import ADMINS, DSN, TOKEN
 from db import set_setting, setting
 from schema import SCHEMA
 from mw import UserMW
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+
+
+async def on_error(event: ErrorEvent):
+    logging.getLogger("bot").exception("update failed", exc_info=event.exception)
+    u = event.update
+    try:
+        if u.callback_query:
+            await u.callback_query.answer("⚠️ Что-то пошло не так, попробуй ещё раз", show_alert=True)
+        elif u.message:
+            await u.message.answer("⚠️ Что-то пошло не так, попробуй ещё раз")
+    except Exception:
+        pass
+    return True
 
 
 async def install_banner(bot: Bot, db):
@@ -43,14 +56,16 @@ async def main():
     dp = Dispatcher()
     dp["db"] = db
 
+    dp.errors.register(on_error)
     for obs in (dp.message, dp.callback_query):
         obs.outer_middleware(UserMW())
         obs.outer_middleware(subs.SubGate())
 
-    for r in (subs.router, core.router, admin.router, ref.router, wd.router):
+    for r in (subs.router, core.router, admin.router, ref.router, wd.router, extra.router):
         dp.include_router(r)
 
     await bot.set_my_commands([BotCommand(command="start", description="Главное меню"),
+                               BotCommand(command="promo", description="Ввести промокод"),
                                BotCommand(command="id", description="Мой ID")])
     await bot.delete_webhook(drop_pending_updates=True)
     await install_banner(bot, db)
